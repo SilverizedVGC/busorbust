@@ -1,0 +1,195 @@
+import { DEFAULT_AGENCY } from "./constants.ts";
+import { getCancelTotal, getPlayer, saveLinkedTokens } from "./db.ts";
+import { finalizeDay } from "./finalize.ts";
+import { rebuildCanceledTrips, scanCanceledTrips } from "./gtfs.ts";
+import { SLASH_COMMANDS } from "./discord/commands.ts";
+import {
+	registerCommands,
+	registerRoleConnectionMetadata,
+} from "./discord/api.ts";
+import { handleInteraction } from "./discord/interactions.ts";
+import {
+	exchangeCode,
+	fetchOAuthUserId,
+	linkedRoleAuthorizeUrl,
+	syncLinkedRoleMetadata,
+} from "./discord/linked-roles.ts";
+import { verifyDiscordRequest } from "./discord/verify.ts";
+import { countCanceledTrips } from "./kv-cancels.ts";
+import { pacificServiceDate } from "./time.ts";
+
+function json(data: unknown, status = 200): Response {
+	return Response.json(data, { status });
+}
+
+function text(body: string, status = 200): Response {
+	return new Response(body, {
+		status,
+		headers: { "Content-Type": "text/plain; charset=utf-8" },
+	});
+}
+
+function agencyOf(url: URL): string {
+	return url.searchParams.get("agency") ?? DEFAULT_AGENCY;
+}
+
+export async function handleHttp(
+	request: Request,
+	env: Env,
+): Promise<Response> {
+	const url = new URL(request.url);
+	const path = url.pathname.replace(/\/+$/, "") || "/";
+
+	if (request.method === "POST" && path === "/interactions") {
+		const { valid, body } = await verifyDiscordRequest(
+			request,
+			env.DISCORD_PUBLIC_KEY,
+		);
+		if (!valid) return new Response("invalid request signature", { status: 401 });
+		return handleInteraction(env, JSON.parse(body));
+	}
+
+	if (request.method === "GET" && path === "/get_current_count") {
+		const agency = agencyOf(url);
+		const serviceDate = pacificServiceDate();
+		const count = await countCanceledTrips(
+			env.CANCELED_TRIPS,
+			agency,
+			serviceDate,
+		);
+		return json({
+			agency,
+			service_date: serviceDate,
+			cancel_count: count,
+			finalized: false,
+		});
+	}
+
+	if (request.method === "GET" && path === "/get_total") {
+		const agency = agencyOf(url);
+		const serviceDate =
+			url.searchParams.get("service_date") ?? pacificServiceDate();
+		const total = await getCancelTotal(env.HISTORY, serviceDate, agency);
+		return json({
+			agency,
+			service_date: serviceDate,
+			cancel_count: total,
+			finalized: total !== null,
+		});
+	}
+
+	if (request.method === "GET" && path === "/get_player") {
+		const userId = url.searchParams.get("user_id");
+		if (!userId) return json({ error: "user_id required" }, 400);
+		const player = await getPlayer(env.HISTORY, userId);
+		if (!player) return json({ error: "not found" }, 404);
+		return json(player);
+	}
+
+	if (request.method === "GET" && path === "/linked-roles") {
+		const redirectUri = `${url.origin}/oauth/callback`;
+		const authorize = linkedRoleAuthorizeUrl(env, redirectUri);
+		return new Response(
+			`<!doctype html><meta charset=utf-8><title>Bus or Bust</title>
+			<body style="font-family:system-ui;padding:2rem">
+			<h1>Bus or Bust</h1>
+			<p><a href="${authorize}">Link Discord</a></p>`,
+			{ headers: { "Content-Type": "text/html; charset=utf-8" } },
+		);
+	}
+
+	if (request.method === "GET" && path === "/oauth/callback") {
+		const code = url.searchParams.get("code");
+		if (!code) return text("missing code", 400);
+		const redirectUri = `${url.origin}/oauth/callback`;
+		const token = await exchangeCode(env, code, redirectUri);
+		if (!token) return text("oauth failed", 400);
+		const userId = await fetchOAuthUserId(token.access_token);
+		if (!userId) return text("could not resolve user", 400);
+		await saveLinkedTokens(
+			env.HISTORY,
+			userId,
+			token.access_token,
+			token.refresh_token ?? null,
+			Math.floor(Date.now() / 1000) + token.expires_in,
+		);
+		await syncLinkedRoleMetadata(env, userId);
+		return text("Linked.");
+	}
+
+	if (request.method === "POST" && path === "/admin/register-commands") {
+		if (!authorizeAdmin(request, env)) return text("unauthorized", 401);
+		const res = await registerCommands(
+			env.DISCORD_APPLICATION_ID,
+			env.DISCORD_BOT_TOKEN,
+			[...SLASH_COMMANDS],
+		);
+		const body = await res.text();
+		return new Response(body, {
+			status: res.status,
+			headers: { "Content-Type": "application/json" },
+		});
+	}
+
+	if (request.method === "POST" && path === "/admin/register-linked-role-metadata") {
+		if (!authorizeAdmin(request, env)) return text("unauthorized", 401);
+		const res = await registerRoleConnectionMetadata(
+			env.DISCORD_APPLICATION_ID,
+			env.DISCORD_BOT_TOKEN,
+		);
+		const body = await res.text();
+		return new Response(body, {
+			status: res.status,
+			headers: { "Content-Type": "application/json" },
+		});
+	}
+
+	if (request.method === "POST" && path === "/admin/scan") {
+		if (!authorizeAdmin(request, env)) return text("unauthorized", 401);
+		const agency = agencyOf(url);
+		const scanned = await scanCanceledTrips(env, agency);
+		return json({
+			agency,
+			service_date: scanned.serviceDate,
+			scanned_canceled: scanned.found,
+			kv_count: scanned.total,
+			delta: scanned.delta,
+		});
+	}
+
+	if (request.method === "POST" && path === "/admin/rebuild") {
+		if (!authorizeAdmin(request, env)) return text("unauthorized", 401);
+		const agency = agencyOf(url);
+		const rebuilt = await rebuildCanceledTrips(env, agency);
+		return json({
+			agency,
+			service_date: rebuilt.serviceDate,
+			cleared_keys: rebuilt.cleared,
+			scanned_canceled: rebuilt.found,
+			kv_count: rebuilt.total,
+		});
+	}
+
+	if (request.method === "POST" && path === "/admin/finalize") {
+		if (!authorizeAdmin(request, env)) return text("unauthorized", 401);
+		const agency = agencyOf(url);
+		const result = await finalizeDay(env, agency);
+		return json(result);
+	}
+
+	if (request.method === "GET" && path === "/health") {
+		return json({ ok: true, service: "busorbust" });
+	}
+
+	if (path === "/" || path === "") {
+		return text("busorbust");
+	}
+
+	return text("not found", 404);
+}
+
+function authorizeAdmin(request: Request, env: Env): boolean {
+	const header = request.headers.get("Authorization") ?? "";
+	const expected = `Bearer ${env.ADMIN_TOKEN}`;
+	return header === expected;
+}
