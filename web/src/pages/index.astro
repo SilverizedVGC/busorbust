@@ -1,0 +1,432 @@
+---
+import Base from "../layouts/Base.astro";
+
+---
+
+<Base>
+	<main class="shell">
+		<h1 class="brand">Bus or Bust</h1>
+		<p class="tagline">
+		Guess how many <strong>VTA</strong> trips get canceled today. Closest guess
+	wins; an exact hit earns 100 XP.
+		</p>
+
+		<section class="stage" aria-live="polite" data-board>
+			<p class="service" data-service>Loading…</p>
+			<p class="number" data-number>—</p>
+			<p class="phase" data-phase hidden></p>
+
+			<dl class="clocks">
+				<div class="clock" data-reveal style="--reveal-index: 0">
+					<dt>Bets close</dt>
+					<dd data-clock="bets_close">—</dd>
+				</div>
+				<div class="clock" data-reveal style="--reveal-index: 1">
+					<dt>Count stops</dt>
+					<dd data-clock="count_stops">—</dd>
+				</div>
+				<div class="clock" data-reveal style="--reveal-index: 2">
+					<dt>Results</dt>
+					<dd data-clock="results">—</dd>
+				</div>
+			</dl>
+
+			<div class="play-grid">
+				<div class="play-panel guess-panel">
+					<h2>Make your guess</h2>
+					<form class="web-guess" data-guess-form>
+						<label>How many trips? <input name="guess" type="number" min="0" max="100000" step="1" required inputmode="numeric" /></label>
+						<button type="submit" data-guess-submit disabled>Lock in guess</button>
+						<p class="guess-status" data-guess-status aria-live="polite"></p>
+					</form>
+				</div>
+
+				<div class="play-panel player-panel">
+					<h2>Your name</h2>
+					<form class="web-guess guest-auth" data-guest-form>
+						<label for="guest-username">Choose a username
+							<input id="guest-username" name="username" type="text" minlength="2" maxlength="24" autocomplete="off" autocapitalize="none" spellcheck="false" required />
+						</label>
+						<div class="identity-actions">
+							<button type="submit" data-guest-submit>Play as guest</button>
+							<a href="https://discord.com/oauth2/authorize" data-discord-login aria-disabled="true">Continue with Discord</a>
+						</div>
+						<p class="guess-status" data-guest-status aria-live="polite">Sign in with Discord to keep your history across devices.</p>
+					</form>
+
+					<div class="discord-auth">
+						<p data-account aria-live="polite">Checking player…</p>
+						<button type="button" data-discord-logout hidden>Sign out</button>
+					</div>
+				</div>
+			</div>
+		</section>
+
+		<section class="organize" aria-labelledby="organize-heading" data-reveal>
+			<h2 id="organize-heading">Did VTA cancel your trip?</h2>
+			<p>
+				A missed connection or a long wait is part of the story behind every
+				canceled trip. Help show how it affects riders.
+			</p>
+			<p class="cta">
+				<span class="action-mock">Share your story</span>
+			</p>
+			<p class="action-note">Rider story collection is taking shape.</p>
+		</section>
+
+		<section class="results" aria-labelledby="results-heading" data-reveal>
+			<h2 id="results-heading">Results</h2>
+			<div class="day-picker">
+				<div
+					class="day-list"
+					role="listbox"
+					aria-label="Results by day"
+					data-day-list
+				></div>
+			</div>
+			<div data-day-panel class="reveal" data-reveal>
+				<p class="empty">Loading…</p>
+			</div>
+		</section>
+
+		<section class="results" aria-labelledby="global-heading" data-reveal>
+			<h2 id="global-heading">Global leaderboard</h2>
+			<div data-global-leaderboard data-reveal><p class="empty">Loading…</p></div>
+		</section>
+	</main>
+
+	<script>
+		import {
+			fetchDay,
+			fetchDays,
+			fetchGlobalLeaderboard,
+			fetchDiscordAuthUrl,
+			fetchLive,
+			fetchWebUser,
+			signOutOfWeb,
+			startGuestSession,
+			submitGuess,
+		} from "../lib/api";
+		import { formatDelta, relativeFromUnix } from "../lib/time";
+
+		let revealObserver: IntersectionObserver | null = null;
+
+		function watchReveals(root: ParentNode = document) {
+			const targets = root.querySelectorAll<HTMLElement>("[data-reveal]:not(.is-visible)");
+			if (!revealObserver) {
+				targets.forEach((target) => target.classList.add("is-visible"));
+				return;
+			}
+			targets.forEach((target) => revealObserver?.observe(target));
+		}
+
+		function startScrollReveals() {
+			if (!("IntersectionObserver" in window)) {
+				watchReveals();
+				return;
+			}
+			document.documentElement.classList.add("motion-ready");
+			revealObserver = new IntersectionObserver((entries) => {
+				for (const entry of entries) {
+					if (!entry.isIntersecting) continue;
+					entry.target.classList.add("is-visible");
+					revealObserver?.unobserve(entry.target);
+				}
+			}, { threshold: 0.12, rootMargin: "0px 0px -6% 0px" });
+			watchReveals();
+		}
+
+		const phaseLabel: Record<string, string> = {
+			preopen: "Early count",
+			betting: "Bets open",
+			watching: "Bets locked",
+			hidden: "Count hidden",
+		};
+
+		function escapeHtml(value: string): string {
+			return value.replace(/[&<>"']/g, (char) => ({
+				"&": "&amp;",
+				"<": "&lt;",
+				">": "&gt;",
+				'"': "&quot;",
+				"'": "&#39;",
+			})[char]!);
+		}
+
+		function playerLabel(row: {
+			display_name: string | null;
+			discord_user_id: string;
+		}): string {
+			return escapeHtml(row.display_name?.trim() || `Player …${row.discord_user_id.slice(-4)}`);
+		}
+
+		function tickClocks(schedule: {
+			bets_close: number;
+			count_stops: number;
+			results: number;
+		}) {
+			for (const [key, unix] of Object.entries(schedule)) {
+				const el = document.querySelector(`[data-clock="${key}"]`);
+				if (el) el.textContent = relativeFromUnix(unix);
+			}
+		}
+
+		async function loadLive() {
+			const live = await fetchLive();
+			const service = document.querySelector("[data-service]");
+			const number = document.querySelector("[data-number]");
+			const phase = document.querySelector("[data-phase]");
+
+			if (service) {
+				service.textContent = live.service_date_label;
+			}
+
+			if (number instanceof HTMLElement) {
+				const hidden = live.cancel_count === null;
+				number.dataset.hidden = hidden ? "true" : "false";
+				number.textContent = hidden
+					? "Curtain"
+					: String(live.cancel_count);
+				number.dataset.ready = "true";
+			}
+
+			if (phase instanceof HTMLElement) {
+				phase.hidden = false;
+				phase.dataset.phase = live.phase;
+				phase.textContent = phaseLabel[live.phase] ?? live.phase;
+			}
+
+			tickClocks(live.schedule);
+		}
+
+		const guessForm = document.querySelector<HTMLFormElement>("[data-guess-form]");
+		const loginLink = document.querySelector<HTMLAnchorElement>("[data-discord-login]");
+		const logoutButton = document.querySelector<HTMLButtonElement>("[data-discord-logout]");
+		const accountLabel = document.querySelector<HTMLElement>("[data-account]");
+		const guestForm = document.querySelector<HTMLFormElement>("[data-guest-form]");
+		const guestSubmit = document.querySelector<HTMLButtonElement>("[data-guest-submit]");
+		const guessButton = document.querySelector<HTMLButtonElement>("[data-guess-submit]");
+		let signedIn = false;
+
+		async function refreshAccount() {
+			if (!loginLink || !accountLabel || !logoutButton || !guessButton || !guestForm) return;
+			try {
+				const user = await fetchWebUser();
+				signedIn = Boolean(user);
+				accountLabel.textContent = user
+					? `Playing as ${user.name} (${user.provider === "guest" ? "guest" : "Discord"})`
+					: "";
+				guestForm.hidden = signedIn;
+				loginLink.hidden = signedIn;
+				logoutButton.hidden = !signedIn;
+				guessButton.disabled = !signedIn;
+				if (!signedIn) {
+					try {
+						loginLink.href = await fetchDiscordAuthUrl();
+						loginLink.removeAttribute("aria-disabled");
+					} catch {
+						loginLink.setAttribute("aria-disabled", "true");
+					}
+				}
+			} catch {
+				accountLabel.textContent = "Could not check your player session.";
+				guestForm.hidden = false;
+				loginLink.setAttribute("aria-disabled", "true");
+				guessButton.disabled = true;
+			}
+		}
+
+		loginLink?.addEventListener("click", (event) => {
+			if (loginLink.getAttribute("aria-disabled") === "true") event.preventDefault();
+		});
+		logoutButton?.addEventListener("click", async () => {
+			if (!accountLabel) return;
+			logoutButton.disabled = true;
+			try {
+				await signOutOfWeb();
+				await refreshAccount();
+			} catch {
+				accountLabel.textContent = "Could not sign out. Please try again.";
+			} finally { logoutButton.disabled = false; }
+		});
+		void refreshAccount();
+
+		guestForm?.addEventListener("submit", async (event) => {
+			event.preventDefault();
+			const username = new FormData(guestForm).get("username");
+			const status = document.querySelector<HTMLElement>("[data-guest-status]");
+			if (typeof username !== "string" || !guestSubmit) return;
+			guestSubmit.disabled = true;
+			if (status) status.textContent = "Setting up your guest profile…";
+			try {
+				await startGuestSession(username);
+				await refreshAccount();
+				const guessStatus = document.querySelector<HTMLElement>("[data-guess-status]");
+				if (guessStatus) guessStatus.textContent = "Ready. Lock in your guess!";
+			} catch (error) {
+				if (status) status.textContent = error instanceof Error ? error.message : "Could not start guest play.";
+			} finally {
+				guestSubmit.disabled = false;
+			}
+		});
+
+		guessForm?.addEventListener("submit", async (event) => {
+			event.preventDefault();
+			const status = document.querySelector<HTMLElement>("[data-guess-status]");
+			const button = guessForm.querySelector<HTMLButtonElement>("button");
+			if (!status || !button) return;
+			if (!signedIn) {
+				status.textContent = "Choose a username first.";
+				return;
+			}
+			const data = new FormData(guessForm);
+			button.disabled = true;
+			status.removeAttribute("data-state");
+			status.textContent = "Submitting…";
+			try {
+				await submitGuess(Number(data.get("guess")));
+				status.textContent = "Guess locked in. Good luck!";
+				status.dataset.state = "success";
+				guessForm.reset();
+			} catch (error) {
+				status.removeAttribute("data-state");
+				status.textContent = error instanceof Error ? error.message : "Could not submit guess.";
+			} finally { button.disabled = false; }
+		});
+
+		async function showDay(serviceDate: string) {
+			const panel = document.querySelector("[data-day-panel]");
+			if (!panel) return;
+			panel.innerHTML = '<p class="empty">Loading…</p>';
+			try {
+				const day = await fetchDay(serviceDate);
+				if (!day.finalized || day.cancel_count === null) {
+					panel.innerHTML = '<p class="empty">No results yet.</p>';
+					return;
+				}
+				const rows =
+					day.leaderboard.length === 0
+						? '<p class="empty">No guesses.</p>'
+						: `<ol class="board">${day.leaderboard
+								.map(
+								(row, i) => `<li data-reveal style="--reveal-index: ${Math.min(i, 7)}" data-winner="${row.winner}">
+									<span class="rank">${i + 1}</span>
+									<span class="entry"><strong>${row.guess}</strong>
+									<span class="meta">${formatDelta(row.delta)}</span>
+									<span class="meta player-name">${playerLabel(row)}</span></span>
+									<span class="xp">+${row.xp_gain} XP</span>
+				</li>`,
+								)
+								.join("")}</ol>`;
+				panel.innerHTML = `
+				<p class="service">${day.service_date_label}</p>
+				<p class="answer">${day.cancel_count}</p>
+				${rows}
+			`;
+				watchReveals(panel);
+			} catch {
+				panel.innerHTML = '<p class="error">Could not load that day.</p>';
+			}
+		}
+
+		async function loadDayOptions() {
+			const dayList = document.querySelector("[data-day-list]");
+			const panel = document.querySelector("[data-day-panel]");
+			if (!(dayList instanceof HTMLElement)) return;
+
+			const days = await fetchDays(7);
+			if (days.length === 0) {
+				dayList.replaceChildren();
+				if (panel) {
+					panel.innerHTML = '<p class="empty">No days yet.</p>';
+				}
+				return;
+			}
+
+			const today =
+				days.find((d) => d.is_today) ??
+				days[days.length - 1] ??
+				days[0];
+
+			dayList.replaceChildren(
+				...days.map((d, i) => {
+					const btn = document.createElement("button");
+					btn.type = "button";
+					btn.className = "day-chip";
+					btn.dataset.reveal = "";
+					btn.style.setProperty("--reveal-index", String(i % 6));
+					btn.setAttribute("role", "option");
+					btn.setAttribute(
+						"aria-selected",
+						d.service_date === today.service_date ? "true" : "false",
+					);
+					btn.dataset.date = d.service_date;
+					btn.dataset.today = d.is_today ? "true" : "false";
+					const scored = d.cancel_count !== null;
+					btn.innerHTML = `
+						<span class="day-chip-badge">${d.is_today ? "Today" : ""}</span>
+						<span class="day-chip-date">${d.service_date_label}</span>
+						<span class="day-chip-count"${scored ? "" : ' data-empty="true"'}>${scored ? d.cancel_count : "—"}</span>
+					`;
+					btn.addEventListener("click", () => {
+						for (const el of dayList.querySelectorAll(".day-chip")) {
+							el.setAttribute("aria-selected", "false");
+						}
+						btn.setAttribute("aria-selected", "true");
+						void showDay(d.service_date);
+					});
+					return btn;
+				}),
+			);
+			const todayChip = dayList.querySelector<HTMLElement>(
+				`[data-date="${today.service_date}"]`,
+			);
+			if (todayChip) {
+				const listRect = dayList.getBoundingClientRect();
+				const chipRect = todayChip.getBoundingClientRect();
+				dayList.scrollLeft = Math.max(
+					0,
+					dayList.scrollLeft + chipRect.left - listRect.left - (listRect.width - chipRect.width) / 2,
+				);
+			}
+			watchReveals(dayList);
+
+			await showDay(today.service_date);
+		}
+
+		async function loadGlobalLeaderboard() {
+			const panel = document.querySelector<HTMLElement>("[data-global-leaderboard]");
+			if (!panel) return;
+			try {
+				const rows = await fetchGlobalLeaderboard();
+				panel.innerHTML = rows.length
+					? `<ol class="board">${rows.map((row, i) => `<li data-reveal style="--reveal-index: ${Math.min(i, 7)}"><span class="rank">${i + 1}</span><span class="entry player-name">${playerLabel(row)}</span><span class="xp">${row.xp} XP</span></li>`).join("")}</ol>`
+					: '<p class="empty">No XP yet. Make the first guess!</p>';
+				watchReveals(panel);
+			} catch {
+				panel.innerHTML = '<p class="error">Could not load the leaderboard.</p>';
+			}
+		}
+
+		async function boot() {
+			try {
+				await loadLive();
+				setInterval(() => {
+					loadLive().catch(() => {});
+				}, 30_000);
+			} catch {
+				const service = document.querySelector("[data-service]");
+				if (service) service.textContent = "Could not load live board";
+			}
+			try {
+				await loadDayOptions();
+			} catch {
+				/* days optional if API down */
+			}
+			void loadGlobalLeaderboard();
+		}
+
+		startScrollReveals();
+		boot();
+	</script>
+</Base>

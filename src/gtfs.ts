@@ -8,7 +8,7 @@ import {
 	clearCanceledTrips,
 	recordCanceledTrips,
 } from "./kv-cancels.ts";
-import { pacificServiceDate } from "./time.ts";
+import { activeServiceDate } from "./time.ts";
 
 async function fetchCanceledTripIds(
 	env: Env,
@@ -52,7 +52,7 @@ export async function scanCanceledTrips(
 	delta: number | null;
 	serviceDate: string;
 }> {
-	const serviceDate = pacificServiceDate();
+	const serviceDate = activeServiceDate();
 	const tripIds = await fetchCanceledTripIds(env, agency, serviceDate);
 	const total = await recordCanceledTrips(
 		env.CANCELED_TRIPS,
@@ -79,7 +79,7 @@ export async function rebuildCanceledTrips(
 	total: number;
 	serviceDate: string;
 }> {
-	const serviceDate = pacificServiceDate();
+	const serviceDate = activeServiceDate();
 	const cleared = await clearCanceledTrips(
 		env.CANCELED_TRIPS,
 		agency,

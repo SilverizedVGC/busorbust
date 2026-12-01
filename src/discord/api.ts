@@ -22,6 +22,24 @@ export async function discordFetch(
 	return fetch(`${API}${path}`, { ...init, headers });
 }
 
+/** Resolve a Discord user's public display name (global_name or username). */
+export async function fetchDiscordDisplayName(
+	token: string,
+	userId: string,
+): Promise<string | null> {
+	const res = await discordFetch(token, `/users/${userId}`);
+	if (!res.ok) {
+		console.error("fetch user failed", userId, res.status, await res.text());
+		return null;
+	}
+	const data = (await res.json()) as {
+		username?: string;
+		global_name?: string | null;
+	};
+	const name = (data.global_name || data.username || "").trim();
+	return name || null;
+}
+
 export async function postChannelMessage(
 	token: string,
 	channelId: string,

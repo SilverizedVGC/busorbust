@@ -1,7 +1,7 @@
 export const SLASH_COMMANDS = [
 	{
 		name: "guess",
-		description: "Guess today's canceled trip count",
+		description: "Guess canceled trips (locks at 7pm PT)",
 		options: [
 			{
 				type: 4, // INTEGER
@@ -23,6 +23,6 @@ export const SLASH_COMMANDS = [
 	},
 	{
 		name: "current",
-		description: "Live canceled trip count so far today",
+		description: "Canceled trips so far",
 	},
 ] as const;

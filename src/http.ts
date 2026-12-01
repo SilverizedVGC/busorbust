@@ -15,8 +15,30 @@ import {
 	syncLinkedRoleMetadata,
 } from "./discord/linked-roles.ts";
 import { verifyDiscordRequest } from "./discord/verify.ts";
+import {
+	beginWebAuth,
+	completeWebAuth,
+	handleWebAuthLogout,
+	handleWebAuthMe,
+	handleGuestLogin,
+	hasWebAuthState,
+	webAuthOptions,
+} from "./discord/web-auth.ts";
 import { countCanceledTrips } from "./kv-cancels.ts";
-import { pacificServiceDate } from "./time.ts";
+import {
+	handlePublicDay,
+	handlePublicDays,
+	handlePublicGuess,
+	handlePublicLive,
+	handlePublicLeaderboard,
+	publicOptions,
+} from "./public-api.ts";
+import {
+	activeServiceDate,
+	countIsVisible,
+	gamePhase,
+	pacificServiceDate,
+} from "./time.ts";
 
 function json(data: unknown, status = 200): Response {
 	return Response.json(data, { status });
@@ -40,6 +62,49 @@ export async function handleHttp(
 	const url = new URL(request.url);
 	const path = url.pathname.replace(/\/+$/, "") || "/";
 
+	if (request.method === "OPTIONS" && path.startsWith("/api/")) {
+		if (path.startsWith("/api/auth/") || path === "/api/guess") {
+			return webAuthOptions(request, env);
+		}
+		return publicOptions();
+	}
+
+	if (request.method === "GET" && path === "/api/auth/start") {
+		return beginWebAuth(request, env);
+	}
+
+	if (request.method === "GET" && path === "/api/auth/me") {
+		return handleWebAuthMe(request, env);
+	}
+
+	if (request.method === "POST" && path === "/api/auth/guest") {
+		return handleGuestLogin(request, env);
+	}
+
+	if (request.method === "POST" && path === "/api/auth/logout") {
+		return handleWebAuthLogout(request, env);
+	}
+
+	if (request.method === "GET" && path === "/api/live") {
+		return handlePublicLive(url, env);
+	}
+
+	if (request.method === "GET" && path === "/api/leaderboard") {
+		return handlePublicLeaderboard(env);
+	}
+
+	if (request.method === "POST" && path === "/api/guess") {
+		return handlePublicGuess(request, env);
+	}
+
+	if (request.method === "GET" && path === "/api/days") {
+		return handlePublicDays(url, env);
+	}
+
+	if (request.method === "GET" && path === "/api/day") {
+		return handlePublicDay(url, env);
+	}
+
 	if (request.method === "POST" && path === "/interactions") {
 		const { valid, body } = await verifyDiscordRequest(
 			request,
@@ -51,7 +116,8 @@ export async function handleHttp(
 
 	if (request.method === "GET" && path === "/get_current_count") {
 		const agency = agencyOf(url);
-		const serviceDate = pacificServiceDate();
+		const serviceDate = activeServiceDate();
+		const phase = gamePhase();
 		const count = await countCanceledTrips(
 			env.CANCELED_TRIPS,
 			agency,
@@ -60,7 +126,9 @@ export async function handleHttp(
 		return json({
 			agency,
 			service_date: serviceDate,
-			cancel_count: count,
+			phase,
+			cancel_count: countIsVisible(phase) ? count : null,
+			cancel_count_internal: count,
 			finalized: false,
 		});
 	}
@@ -99,6 +167,9 @@ export async function handleHttp(
 	}
 
 	if (request.method === "GET" && path === "/oauth/callback") {
+		if (hasWebAuthState(url)) {
+			return completeWebAuth(request, env, url);
+		}
 		const code = url.searchParams.get("code");
 		if (!code) return text("missing code", 400);
 		const redirectUri = `${url.origin}/oauth/callback`;
@@ -114,7 +185,13 @@ export async function handleHttp(
 			Math.floor(Date.now() / 1000) + token.expires_in,
 		);
 		await syncLinkedRoleMetadata(env, userId);
-		return text("Linked.");
+		return new Response(null, {
+			status: 302,
+			headers: {
+				Location: `${env.WEB_ORIGIN || "https://busorbust-web.quacksire.workers.dev"}/linked`,
+				"Cache-Control": "no-store",
+			},
+		});
 	}
 
 	if (request.method === "POST" && path === "/admin/register-commands") {
@@ -173,7 +250,26 @@ export async function handleHttp(
 	if (request.method === "POST" && path === "/admin/finalize") {
 		if (!authorizeAdmin(request, env)) return text("unauthorized", 401);
 		const agency = agencyOf(url);
-		const result = await finalizeDay(env, agency);
+		const force = url.searchParams.get("force") === "1";
+		const resultsOnly = url.searchParams.get("results_only") === "1";
+		const serviceDate = url.searchParams.get("service_date") ?? undefined;
+		const countRaw = url.searchParams.get("count");
+		const cancelCount =
+			countRaw !== null && countRaw !== ""
+				? Number(countRaw)
+				: undefined;
+		if (
+			cancelCount !== undefined &&
+			(!Number.isInteger(cancelCount) || cancelCount < 0)
+		) {
+			return json({ error: "count must be a non-negative integer" }, 400);
+		}
+		const result = await finalizeDay(env, agency, {
+			force,
+			resultsOnly,
+			serviceDate,
+			cancelCount,
+		});
 		return json(result);
 	}
 

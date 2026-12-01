@@ -1,4 +1,7 @@
-import { secondsUntilKvExpiry } from "./time.ts";
+import {
+	secondsUntilFinalSnapshotExpiry,
+	secondsUntilKvExpiry,
+} from "./time.ts";
 
 export function cancelKey(
 	agency: string,
@@ -14,6 +17,10 @@ function tripPrefix(agency: string, serviceDate: string): string {
 
 function lastCountKey(agency: string, serviceDate: string): string {
 	return `lastcount:${agency}:${serviceDate}`;
+}
+
+function finalCountKey(agency: string, serviceDate: string): string {
+	return `finalcount:${agency}:${serviceDate}`;
 }
 
 async function listAllKeys(
@@ -37,6 +44,23 @@ async function deleteKeys(kv: KVNamespace, keys: string[]): Promise<void> {
 	}
 }
 
+/** Wipe only one service day's trip + count keys (leaves other days alone). */
+export async function wipeServiceDayKeys(
+	kv: KVNamespace,
+	agency: string,
+	serviceDate: string,
+): Promise<number> {
+	const dated = await listAllKeys(kv, tripPrefix(agency, serviceDate));
+	const extras = [
+		lastCountKey(agency, serviceDate),
+		finalCountKey(agency, serviceDate),
+		`set:${agency}:${serviceDate}`,
+	];
+	const toDelete = [...new Set([...dated, ...extras])];
+	await deleteKeys(kv, toDelete);
+	return toDelete.length;
+}
+
 /** Wipe this day's trip keys (+ legacy undated keys) so a rebuild starts clean. */
 export async function clearCanceledTrips(
 	kv: KVNamespace,
@@ -54,6 +78,7 @@ export async function clearCanceledTrips(
 		`set:${agency}:${serviceDate}`,
 		`lastcount:${agency}`,
 		lastCountKey(agency, serviceDate),
+		finalCountKey(agency, serviceDate),
 	];
 	const toDelete = [...new Set([...dated, ...legacyOnly, ...extras])];
 	await deleteKeys(kv, toDelete);
@@ -84,7 +109,9 @@ export async function recordCanceledTrips(
 
 	// source of truth: per-trip keys
 	const keys = await listAllKeys(kv, tripPrefix(agency, serviceDate));
-	return keys.length;
+	const total = keys.length;
+	await setFinalCount(kv, agency, serviceDate, total);
+	return total;
 }
 
 export async function countCanceledTrips(
@@ -94,6 +121,24 @@ export async function countCanceledTrips(
 ): Promise<number> {
 	const keys = await listAllKeys(kv, tripPrefix(agency, serviceDate));
 	return keys.length;
+}
+
+/**
+ * Best available total for finalize: live trip keys, else snapshot / last board count.
+ * Guards the 9am race where trip keys may already be gone.
+ */
+export async function resolveCancelCount(
+	kv: KVNamespace,
+	agency: string,
+	serviceDate: string,
+): Promise<number> {
+	const trips = await countCanceledTrips(kv, agency, serviceDate);
+	if (trips > 0) return trips;
+	const snap = await getFinalCount(kv, agency, serviceDate);
+	if (snap !== null && snap > 0) return snap;
+	const last = await getLastPublishedCount(kv, agency, serviceDate);
+	if (last !== null && last > 0) return last;
+	return 0;
 }
 
 export async function getLastPublishedCount(
@@ -115,5 +160,28 @@ export async function setLastPublishedCount(
 ): Promise<void> {
 	await kv.put(lastCountKey(agency, serviceDate), String(count), {
 		expirationTtl: secondsUntilKvExpiry(),
+	});
+	await setFinalCount(kv, agency, serviceDate, count);
+}
+
+export async function getFinalCount(
+	kv: KVNamespace,
+	agency: string,
+	serviceDate: string,
+): Promise<number | null> {
+	const raw = await kv.get(finalCountKey(agency, serviceDate));
+	if (raw === null) return null;
+	const n = Number(raw);
+	return Number.isFinite(n) ? n : null;
+}
+
+export async function setFinalCount(
+	kv: KVNamespace,
+	agency: string,
+	serviceDate: string,
+	count: number,
+): Promise<void> {
+	await kv.put(finalCountKey(agency, serviceDate), String(count), {
+		expirationTtl: secondsUntilFinalSnapshotExpiry(serviceDate),
 	});
 }

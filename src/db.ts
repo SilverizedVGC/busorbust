@@ -4,6 +4,7 @@ export type Player = {
 	daily_streak: number;
 	last_guess_date: string | null;
 	last_win_date: string | null;
+	display_name: string | null;
 };
 
 export type Guess = {
@@ -11,6 +12,7 @@ export type Guess = {
 	agency: string;
 	discord_user_id: string;
 	guess: number;
+	display_name?: string | null;
 };
 
 export type GuildSettings = {
@@ -105,7 +107,73 @@ export async function touchPlayerGuess(
 		daily_streak: streak,
 		last_guess_date: serviceDate,
 		last_win_date: existing?.last_win_date ?? null,
+		display_name: existing?.display_name ?? null,
 	};
+}
+
+/** Persist Discord display name for web leaderboards. */
+export async function upsertPlayerDisplayName(
+	db: D1Database,
+	userId: string,
+	displayName: string,
+): Promise<void> {
+	const name = displayName.trim();
+	if (!name) return;
+	await db
+		.prepare(
+			`INSERT INTO players (discord_user_id, xp, daily_streak, display_name, updated_at)
+       VALUES (?, 0, 0, ?, datetime('now'))
+       ON CONFLICT(discord_user_id) DO UPDATE SET
+         display_name = excluded.display_name,
+         updated_at = datetime('now')`,
+		)
+		.bind(userId, name)
+		.run();
+}
+
+export async function getPlayerDisplayNames(
+	db: D1Database,
+	userIds: string[],
+): Promise<Map<string, string>> {
+	const out = new Map<string, string>();
+	if (userIds.length === 0) return out;
+	const unique = [...new Set(userIds)];
+	// D1 bind limit is fine for a day's guess list
+	const placeholders = unique.map(() => "?").join(",");
+	const { results } = await db
+		.prepare(
+			`SELECT discord_user_id, display_name FROM players
+       WHERE discord_user_id IN (${placeholders})
+         AND display_name IS NOT NULL AND display_name != ''`,
+		)
+		.bind(...unique)
+		.all<{ discord_user_id: string; display_name: string }>();
+	for (const row of results ?? []) {
+		out.set(row.discord_user_id, row.display_name);
+	}
+	return out;
+}
+
+export type GlobalLeaderboardEntry = {
+	discord_user_id: string;
+	display_name: string | null;
+	xp: number;
+};
+
+export async function listGlobalLeaderboard(
+	db: D1Database,
+	limit = 100,
+): Promise<GlobalLeaderboardEntry[]> {
+	const { results } = await db
+		.prepare(
+			`SELECT discord_user_id, display_name, xp FROM players
+       WHERE xp > 0
+       ORDER BY xp DESC, last_win_date DESC, discord_user_id ASC
+       LIMIT ?`,
+		)
+		.bind(limit)
+		.all<GlobalLeaderboardEntry>();
+	return results ?? [];
 }
 
 export async function listGuesses(
@@ -115,8 +183,11 @@ export async function listGuesses(
 ): Promise<Guess[]> {
 	const { results } = await db
 		.prepare(
-			`SELECT service_date, agency, discord_user_id, guess
-       FROM guesses WHERE service_date = ? AND agency = ?`,
+			`SELECT g.service_date, g.agency, g.discord_user_id, g.guess,
+              p.display_name AS display_name
+       FROM guesses g
+       LEFT JOIN players p ON p.discord_user_id = g.discord_user_id
+       WHERE g.service_date = ? AND g.agency = ?`,
 		)
 		.bind(serviceDate, agency)
 		.all<Guess>();
@@ -156,6 +227,48 @@ export async function getCancelTotal(
 	return row?.cancel_count ?? null;
 }
 
+export type CancelTotalRow = {
+	service_date: string;
+	agency: string;
+	cancel_count: number;
+};
+
+export async function listRecentCancelTotals(
+	db: D1Database,
+	agency: string,
+	limit = 14,
+): Promise<CancelTotalRow[]> {
+	const { results } = await db
+		.prepare(
+			`SELECT service_date, agency, cancel_count
+       FROM cancellation_totals
+       WHERE agency = ?
+       ORDER BY service_date DESC
+       LIMIT ?`,
+		)
+		.bind(agency, limit)
+		.all<CancelTotalRow>();
+	return results ?? [];
+}
+
+/** Earliest service day we have history for (totals or guesses). */
+export async function getEarliestServiceDate(
+	db: D1Database,
+	agency: string,
+): Promise<string | null> {
+	const row = await db
+		.prepare(
+			`SELECT MIN(service_date) AS service_date FROM (
+         SELECT service_date FROM cancellation_totals WHERE agency = ?
+         UNION ALL
+         SELECT service_date FROM guesses WHERE agency = ?
+       )`,
+		)
+		.bind(agency, agency)
+		.first<{ service_date: string | null }>();
+	return row?.service_date ?? null;
+}
+
 export async function addPlayerXp(
 	db: D1Database,
 	userId: string,
@@ -189,6 +302,7 @@ export async function addPlayerXp(
 		daily_streak: streak,
 		last_guess_date: existing?.last_guess_date ?? null,
 		last_win_date: lastWin,
+		display_name: existing?.display_name ?? null,
 	};
 }
 

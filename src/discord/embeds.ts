@@ -1,8 +1,12 @@
 import { agencyLabel, CMD_GUESS } from "../constants.ts";
 import {
+	betCloseUnix,
+	countStopsUnix,
 	discordTimestamp,
 	formatServiceDate,
-	nextFinalizeUnix,
+	gamePhase,
+	resultsUnix,
+	type GamePhase,
 } from "../time.ts";
 
 type Embed = {
@@ -15,25 +19,23 @@ type Embed = {
 };
 
 const COLOR_GUESS = 0x22c55e;
+const COLOR_START = 0x3b82f6;
 
 export type LeaderboardRow = {
 	discord_user_id: string;
 	guess: number;
-	/** null if went over */
-	delta: number | null;
+	/** Absolute distance from the final count. */
+	delta: number;
 	xpGain: number;
 	winner: boolean;
 };
 
-const COLOR_START = 0x3b82f6;
-
 export function guessEmbed(userId: string, guess: number): Embed {
 	return {
 		color: COLOR_GUESS,
-		// footers are plain text — command mentions only work in description
 		description:
 			`<@${userId}> guessed **${guess}**!\n` +
-			`-# Place your guess with ${CMD_GUESS}`,
+			`-# ${CMD_GUESS}`,
 	};
 }
 
@@ -49,20 +51,30 @@ function formatCountDelta(delta: number | null): string {
 	return ` (${sign}${delta})`;
 }
 
+/** Rules only while betting. Other phases let the timed fields speak. */
+function phaseBlurb(phase: GamePhase): string {
+	if (phase !== "betting") return "";
+	return (
+		`\n\n${CMD_GUESS} one guess locked until next round.\n` +
+		`Closest guess wins. Exact hit earns 100 XP.`
+	);
+}
+
 export function startGameEmbed(opts: {
 	agency: string;
 	serviceDate: string;
 	endsAtUnix?: number;
 	currentCount?: number;
 	countDelta?: number | null;
+	phase?: GamePhase;
 }): Embed {
-	const endsAt = opts.endsAtUnix ?? nextFinalizeUnix();
+	const phase = opts.phase ?? gamePhase();
 	const label = agencyLabel(opts.agency);
 
 	let countLine = "";
-	if (opts.currentCount !== undefined) {
+	if (phase !== "hidden" && opts.currentCount !== undefined) {
 		countLine =
-			`\n\nCurrent cancellations so far: **${opts.currentCount}**` +
+			`\n\n**${opts.currentCount}** canceled` +
 			formatCountDelta(
 				opts.countDelta === undefined ? null : opts.countDelta,
 			);
@@ -72,9 +84,8 @@ export function startGameEmbed(opts: {
 		title: "Bus or Bust",
 		color: COLOR_START,
 		description:
-			`Guess how many **${label}** trips get canceled today.\n\n` +
-			`${CMD_GUESS} one guess locked until next round.\n\n` +
-			`Closest without going over wins.` +
+			`Guess how many **${label}** trips get canceled today.` +
+			phaseBlurb(phase) +
 			countLine,
 		fields: [
 			{
@@ -83,13 +94,18 @@ export function startGameEmbed(opts: {
 				inline: true,
 			},
 			{
-				name: "Agency",
-				value: label,
+				name: "Count stops",
+				value: discordTimestamp(countStopsUnix(opts.serviceDate), "R"),
 				inline: true,
 			},
 			{
-				name: "Ends",
-				value: discordTimestamp(endsAt, "R"),
+				name: "Bets close",
+				value: discordTimestamp(betCloseUnix(opts.serviceDate), "R"),
+				inline: true,
+			},
+			{
+				name: "Results",
+				value: discordTimestamp(resultsUnix(opts.serviceDate), "R"),
 				inline: true,
 			},
 		],
@@ -121,11 +137,11 @@ export function resultsMessage(opts: {
 
 	const content =
 		`# Bus or Bust\n` +
-		`The correct answer today was **${opts.cancelCount}** cancellations.\n\n` +
+		`**${opts.cancelCount}** cancellations\n` +
 		`### ${formatServiceDate(opts.serviceDate)} ${label}\n\n` +
 		`## Leaderboard\n` +
 		`${board}\n\n` +
-		`Next game ${discordTimestamp(opts.nextGameUnix, "R")}`;
+		`Bets close ${discordTimestamp(opts.nextGameUnix, "R")}`;
 
 	return {
 		content,

@@ -1,4 +1,4 @@
-import { CMD_GUESS, DEFAULT_AGENCY, XP_SUBMIT } from "../constants.ts";
+import { CMD_GUESS, DEFAULT_AGENCY } from "../constants.ts";
 import { postAndTrackStartMessage } from "../board.ts";
 import {
 	getGuildSettings,
@@ -6,9 +6,16 @@ import {
 	insertGuess,
 	setWinnerChannel,
 	touchPlayerGuess,
+	upsertPlayerDisplayName,
 } from "../db.ts";
 import { countCanceledTrips } from "../kv-cancels.ts";
-import { pacificServiceDate, previousServiceDate } from "../time.ts";
+import {
+	activeServiceDate,
+	discordTimestamp,
+	gamePhase,
+	nextPhaseUnix,
+	previousServiceDate,
+} from "../time.ts";
 import { postChannelMessage } from "./api.ts";
 import { guessEmbed } from "./embeds.ts";
 import { syncLinkedRoleMetadata } from "./linked-roles.ts";
@@ -19,8 +26,20 @@ type Interaction = {
 	token?: string;
 	guild_id?: string;
 	channel_id?: string;
-	member?: { user?: { id: string }; permissions?: string };
-	user?: { id: string };
+	member?: {
+		user?: {
+			id: string;
+			username?: string;
+			global_name?: string | null;
+		};
+		nick?: string | null;
+		permissions?: string;
+	};
+	user?: {
+		id: string;
+		username?: string;
+		global_name?: string | null;
+	};
 	data?: {
 		name: string;
 		options?: Array<{ name: string; type: number; value: unknown }>;
@@ -42,6 +61,17 @@ function reply(content: string, ephemeral = true) {
 
 function userId(i: Interaction): string | null {
 	return i.member?.user?.id ?? i.user?.id ?? null;
+}
+
+function displayNameOf(i: Interaction): string | null {
+	const nick = i.member?.nick?.trim();
+	if (nick) return nick;
+	const u = i.member?.user ?? i.user;
+	if (!u) return null;
+	const global = u.global_name?.trim();
+	if (global) return global;
+	const username = u.username?.trim();
+	return username || null;
 }
 
 function opt<T>(i: Interaction, name: string): T | undefined {
@@ -89,12 +119,24 @@ async function handleGuess(
 		return reply("Invalid guess.");
 	}
 
+	const phase = gamePhase();
+	if (phase !== "betting") {
+		const when = discordTimestamp(nextPhaseUnix(), "R");
+		if (phase === "watching") {
+			return reply(`Bets closed. Count hides ${when}.`);
+		}
+		if (phase === "preopen") {
+			return reply(`Bets open ${when}.`);
+		}
+		return reply(`Results ${when}.`);
+	}
+
 	const guildId = interaction.guild_id;
 	const settings = guildId
 		? await getGuildSettings(env.HISTORY, guildId)
 		: null;
 	const agency = settings?.agency ?? DEFAULT_AGENCY;
-	const serviceDate = pacificServiceDate();
+	const serviceDate = activeServiceDate();
 	const prev = previousServiceDate(serviceDate);
 
 	const inserted = await insertGuess(env.HISTORY, {
@@ -107,12 +149,17 @@ async function handleGuess(
 		return reply("Guess already locked for this round.");
 	}
 
+	const name = displayNameOf(interaction);
+	if (name) {
+		await upsertPlayerDisplayName(env.HISTORY, uid, name);
+	}
+
 	const player = await touchPlayerGuess(
 		env.HISTORY,
 		uid,
 		serviceDate,
 		prev,
-		XP_SUBMIT,
+		0,
 	);
 
 	await syncLinkedRoleMetadata(env, uid);
@@ -146,7 +193,8 @@ async function handleSetChannel(
 		DEFAULT_AGENCY,
 	);
 
-	const serviceDate = pacificServiceDate();
+	const serviceDate = activeServiceDate();
+	const phase = gamePhase();
 	const count = await countCanceledTrips(
 		env.CANCELED_TRIPS,
 		DEFAULT_AGENCY,
@@ -160,6 +208,7 @@ async function handleSetChannel(
 			agency: DEFAULT_AGENCY,
 			serviceDate,
 			currentCount: count,
+			phase,
 		},
 	);
 
@@ -186,6 +235,10 @@ async function handleCurrent(
 	env: Env,
 	interaction: Interaction,
 ): Promise<Response> {
+	if (gamePhase() === "hidden") {
+		return reply(`Hidden. Results ${discordTimestamp(nextPhaseUnix(), "R")}`);
+	}
+
 	const guildId = interaction.guild_id;
 	const settings = guildId
 		? await getGuildSettings(env.HISTORY, guildId)
@@ -194,7 +247,7 @@ async function handleCurrent(
 	const count = await countCanceledTrips(
 		env.CANCELED_TRIPS,
 		agency,
-		pacificServiceDate(),
+		activeServiceDate(),
 	);
 	return reply(`**${count}** canceled so far`);
 }

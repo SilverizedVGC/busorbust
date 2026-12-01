@@ -6,7 +6,10 @@
 		"dev": "cf dev",
 		"build": "cf build",
 		"deploy": "cf deploy",
-		"typecheck": "cf workers types && tsc"
+		"typecheck": "cf workers types && tsc",
+		"web:dev": "npm --prefix web run dev",
+		"web:build": "npm --prefix web run build",
+		"web:preview": "npm --prefix web run preview"
 	},
 	"devDependencies": {
 		"@cloudflare/vite-plugin": "beta",
