@@ -188,7 +188,7 @@ export async function handleHttp(
 		return new Response(null, {
 			status: 302,
 			headers: {
-				Location: `${env.WEB_ORIGIN || "https://busorbust-web.quacksire.workers.dev"}/linked`,
+				Location: `${env.WEB_ORIGIN || "https://silverizedvgc.github.io/busorbust"}/linked`,
 				"Cache-Control": "no-store",
 			},
 		});

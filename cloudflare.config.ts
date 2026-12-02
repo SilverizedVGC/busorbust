@@ -24,7 +24,7 @@ export default defineConfig({
 			DISCORD_APPLICATION_ID: bindings.secret(),
 			DISCORD_CLIENT_SECRET: bindings.secret(),
 			ADMIN_TOKEN: bindings.secret(),
-			WEB_ORIGIN: bindings.text("https://busorbust-web.quacksire.workers.dev"),
+			WEB_ORIGIN: bindings.text("https://silverizedvgc.github.io/busorbust"),
 		},
 	},
 });

@@ -1,8 +1,8 @@
-export const DEFAULT_AGENCY = "SC";
+export const DEFAULT_AGENCY = "AC";
 
 /** Display names for 511 agency codes. */
 export const AGENCY_LABELS: Record<string, string> = {
-	SC: "VTA",
+	AC: "AC Transit",
 };
 
 export function agencyLabel(agency: string): string {
